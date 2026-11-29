@@ -1,7 +1,9 @@
-# streamlit >= 1.49 for width="stretch" on dataframes (replaces the deprecated
-# use_container_width argument).
-streamlit>=1.49
-pandas
-numpy
-pydeck
-matplotlib
+# Pinned to the versions exercised by the test suite (Python 3.12).
+# streamlit >= 1.49 is required for width="stretch" on dataframes.
+streamlit==1.67.0
+pandas==3.1.1
+numpy==2.5.5
+pydeck==0.9.3
+matplotlib==3.11.2
+openpyxl==3.1.5
+jinja2==3.1.6

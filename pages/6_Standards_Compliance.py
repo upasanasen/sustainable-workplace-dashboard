@@ -1,6 +1,9 @@
 import streamlit as st
 
-from utils import io, scoring
+from ui.uploads import compliance_register, load_sites, render_upload_panel
+from utils import scoring
+
+render_upload_panel()
 
 st.title("Standards & Compliance Dashboard")
 st.write(
@@ -8,11 +11,15 @@ st.write(
     "governance, and reporting readiness."
 )
 
-sites = io.load_sites()
-site_choice = st.selectbox("Select Site", ["All Sites"] + sites["site"].tolist())
+sites = load_sites()
+site_choice = st.selectbox(
+    "Select Site",
+    ["All Sites"] + sites["site"].tolist(),
+    key="compliance_site",
+)
 selected_site = None if site_choice == "All Sites" else site_choice
 
-register = io.compliance_register(selected_site)
+register = compliance_register(selected_site)
 
 st.divider()
 st.subheader("Compliance KPIs")
@@ -40,7 +47,7 @@ st.divider()
 st.subheader("Compliance Register")
 st.caption(
     "Controls from `data/standards_checklist.csv` joined to per-site status in "
-    "`data/site_standards_status.csv`."
+    "`data/site_standards_status.csv`. The site selector filters this register."
 )
 display = register if selected_site is None else register.drop(columns=["site"])
 st.dataframe(
@@ -58,7 +65,7 @@ st.dataframe(
 st.divider()
 st.subheader("Completion by Site")
 by_site = (
-    io.compliance_register()
+    compliance_register()
     .groupby("site")["status"]
     .apply(scoring.compliance_rate)
     .reset_index(name="completion_percent")

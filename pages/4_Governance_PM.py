@@ -1,17 +1,27 @@
 import pandas as pd
 import streamlit as st
 
-from utils import io, scoring
+from ui.uploads import load_change_log, load_raid_log, render_upload_panel
+from utils import scoring
+
+render_upload_panel()
 
 st.title("Governance & Program Management Dashboard")
 
-raid = io.load_raid_log()
-changes = io.load_change_log()
+raid = load_raid_log()
+changes = load_change_log()
 
-severity = raid.apply(
-    lambda r: scoring.risk_severity(r["impact"], r["likelihood"]), axis=1, result_type="expand"
-)
-raid = pd.concat([raid, severity[["score", "band"]]], axis=1)
+if raid.empty:
+    raid = raid.copy()
+    raid["score"] = pd.Series(dtype="int64")
+    raid["band"] = pd.Series(dtype="object")
+else:
+    severity = raid.apply(
+        lambda r: scoring.risk_severity(r["impact"], r["likelihood"]),
+        axis=1,
+        result_type="expand",
+    )
+    raid = pd.concat([raid, severity[["score", "band"]]], axis=1)
 
 st.subheader("Program Status Overview")
 open_items = raid[raid["status"] != "Closed"]

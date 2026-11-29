@@ -1,16 +1,17 @@
 """Vendor scoring, compliance rates and RAG banding.
 
-The vendor formula is the one that was inline on the procurement page, kept
-deliberately unchanged so published scorecards still reconcile; it is moved here
-so it can be tested and so the weight handling has one definition instead of
-being re-derived per page.
+The weighted score is the one that was inline on the procurement page. The
+component previously labelled "cost" is a transform of lead time
+(`1 - min(lead_time_weeks / 20, 1)`). vendors.csv has no price field, so the
+weight is named lead time here and on the page. Renaming it keeps published
+numeric scores comparable without pretending the input is a cost.
 """
 
 from __future__ import annotations
 
 import pandas as pd
 
-# A vendor at or beyond this lead time scores zero on cost.
+# A vendor at or beyond this lead time scores zero on delivery.
 LEAD_TIME_CEILING_WEEKS = 20.0
 MAX_RATING = 5.0
 # Credit for a vendor holding the environmental management certification.
@@ -20,31 +21,60 @@ SUSTAINABILITY_CERT = "ISO 14001"
 
 RISK_RANK = {"Low": 1, "Medium": 2, "High": 3}
 
+# Vendor `region` tags that count as local for each site region. Global vendors
+# are kept for every site. "All Sites" passes region=None and skips the filter.
+REGION_VENDOR_TAGS = {
+    "Europe": {"EU", "Europe"},
+    "North America": {"North America", "US", "United States"},
+    "Asia": {"Asia", "APAC"},
+}
 
-def normalise_weights(cost: float, quality: float, sustainability: float) -> dict | None:
+
+def vendors_for_region(vendors: pd.DataFrame, region: str | None) -> pd.DataFrame:
+    """Vendors that can serve `region`, or the whole register when region is None."""
+    if region is None or str(region).strip() == "":
+        return vendors.copy().reset_index(drop=True)
+    local = REGION_VENDOR_TAGS.get(str(region), {str(region)})
+    allowed = set(local) | {"Global"}
+    return vendors[vendors["region"].isin(allowed)].reset_index(drop=True)
+
+
+def normalise_weights(
+    lead_time: float, quality: float, sustainability: float
+) -> dict | None:
     """Scale three weights to sum to 1, or None if they are all zero."""
-    total = float(cost) + float(quality) + float(sustainability)
+    total = float(lead_time) + float(quality) + float(sustainability)
     if total <= 0:
         return None
     return {
-        "cost": float(cost) / total,
+        "lead_time": float(lead_time) / total,
         "quality": float(quality) / total,
         "sustainability": float(sustainability) / total,
     }
 
 
-def vendor_score(vendor: pd.Series, cost_weight: float, quality_weight: float,
-                 sustainability_weight: float) -> dict | None:
+def vendor_score(
+    vendor: pd.Series,
+    lead_time_weight: float,
+    quality_weight: float,
+    sustainability_weight: float,
+) -> dict | None:
     """Weighted 0-1 score for one vendor, with its components exposed.
 
+    The first component is lead time, not price: shorter delivery scores
+    higher, and a lead time at or beyond `LEAD_TIME_CEILING_WEEKS` scores 0.
     Returns None when every weight is zero, which the caller surfaces as a
     prompt rather than dividing by zero.
     """
-    weights = normalise_weights(cost_weight, quality_weight, sustainability_weight)
+    weights = normalise_weights(
+        lead_time_weight, quality_weight, sustainability_weight
+    )
     if weights is None:
         return None
 
-    cost_score = 1.0 - min(float(vendor["lead_time_weeks"]) / LEAD_TIME_CEILING_WEEKS, 1.0)
+    lead_time_score = 1.0 - min(
+        float(vendor["lead_time_weeks"]) / LEAD_TIME_CEILING_WEEKS, 1.0
+    )
     quality_score = min(float(vendor["rating"]) / MAX_RATING, 1.0)
     certified = SUSTAINABILITY_CERT in str(vendor.get("certs", ""))
     sustainability_score = (
@@ -52,13 +82,13 @@ def vendor_score(vendor: pd.Series, cost_weight: float, quality_weight: float,
     )
 
     total = (
-        weights["cost"] * cost_score
+        weights["lead_time"] * lead_time_score
         + weights["quality"] * quality_score
         + weights["sustainability"] * sustainability_score
     )
     return {
         "total": total,
-        "cost_score": cost_score,
+        "lead_time_score": lead_time_score,
         "quality_score": quality_score,
         "sustainability_score": sustainability_score,
         "weights": weights,

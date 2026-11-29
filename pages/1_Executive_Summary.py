@@ -1,3 +1,4 @@
+import pandas as pd
 import streamlit as st
 
 try:
@@ -5,49 +6,90 @@ try:
 except ImportError:  # optional: the map is decoration, the metrics are the page
     pdk = None
 
-from utils import calc_emissions, io
+from ui.uploads import energy_factor, load_sites, render_upload_panel
+from utils import calc_emissions
+
+render_upload_panel()
 
 st.title("Executive Program Overview")
 
-sites = io.load_sites()
+sites = load_sites()
 
 st.subheader("Total Program Metrics")
 col1, col2, col3, col4 = st.columns(4)
 col1.metric("Sites", f"{len(sites)}")
 col2.metric("Total Office Area (sqm)", f"{int(sites['office_area_sqm'].sum()):,}")
 col3.metric("Total Employees Impacted", f"{int(sites['employees'].sum()):,}")
-col4.metric("Rooftop Garden Potential (sqm)", f"{int(sites['roof_area_sqm'].sum()):,}")
+col4.metric("Roof area (sqm)", f"{int(sites['roof_area_sqm'].sum()):,}")
 
 st.subheader("Site Portfolio")
-st.dataframe(sites, width="stretch", hide_index=True)
+st.dataframe(
+    sites[
+        ["site", "country", "region", "employees", "office_area_sqm", "roof_area_sqm"]
+    ],
+    width="stretch",
+    hide_index=True,
+)
 
 st.subheader("Portfolio by Region")
 by_region = (
-    sites.groupby("region")
+    sites.groupby("region", as_index=False)
     .agg(
         sites=("site", "count"),
         employees=("employees", "sum"),
         office_area_sqm=("office_area_sqm", "sum"),
         roof_area_sqm=("roof_area_sqm", "sum"),
     )
-    .reset_index()
 )
-by_region["grid_factor_t_per_kwh"] = by_region["region"].apply(calc_emissions.grid_intensity)
 st.dataframe(
     by_region.rename(
         columns={
-            "region": "Region", "sites": "Sites", "employees": "Employees",
-            "office_area_sqm": "Office area (sqm)", "roof_area_sqm": "Roof area (sqm)",
-            "grid_factor_t_per_kwh": "Grid factor (t CO₂e/kWh)",
+            "region": "Region",
+            "sites": "Sites",
+            "employees": "Employees",
+            "office_area_sqm": "Office area (sqm)",
+            "roof_area_sqm": "Roof area (sqm)",
         }
-    ).style.format({"Grid factor (t CO₂e/kWh)": "{:.6f}"}),
+    ),
+    width="stretch",
+    hide_index=True,
+)
+
+st.subheader("Tariffs and grid factors")
+factor_rows = []
+narration = []
+for _, site in sites.iterrows():
+    factor = energy_factor(site["country"], site["region"])
+    factor_rows.append(
+        {
+            "Site": site["site"],
+            "Country": site["country"],
+            "Tariff (€/kWh)": factor["electricity_eur_per_kwh"],
+            "Tariff year": factor["price_year"],
+            "Grid (t CO₂e/kWh)": factor["grid_t_per_kwh"],
+            "Grid year": factor["grid_year"],
+        }
+    )
+    narration.append((site["site"], factor))
+st.dataframe(
+    pd.DataFrame(factor_rows).style.format(
+        {"Tariff (€/kWh)": "{:.3f}", "Grid (t CO₂e/kWh)": "{:.6f}"}
+    ),
     width="stretch",
     hide_index=True,
 )
 st.caption(
-    "Grid factors drive the carbon page: the same efficiency measure saves more "
-    "CO₂e in a higher-intensity grid."
+    "Each site uses its country row when one exists, then its region, then the "
+    "European default (€0.25/kWh and "
+    f"{calc_emissions.DEFAULT_GRID_INTENSITY_T_PER_KWH:.6f} t CO₂e/kWh). "
+    "Ember figures are lifecycle intensities. The New York grid factor is an "
+    "EPA eGRID combustion rate. Use them to rank options."
 )
+with st.expander("Source and year for each site"):
+    for site_name, factor in narration:
+        st.markdown(f"**{site_name}**")
+        st.caption(calc_emissions.describe_price(factor))
+        st.caption(calc_emissions.describe_grid(factor))
 
 st.subheader("Strategic Objective")
 st.markdown(
@@ -101,7 +143,7 @@ st.pydeck_chart(
         layers=[layer],
         initial_view_state=view_state,
         tooltip={
-            "text": "{site}\nEmployees: {employees}\n"
+            "text": "{site} ({country})\nEmployees: {employees}\n"
                     "Office area: {office_area_sqm} sqm\nRoof area: {roof_area_sqm} sqm"
         },
     )

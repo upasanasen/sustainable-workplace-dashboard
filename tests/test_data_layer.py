@@ -153,6 +153,41 @@ def test_roi_summary_defaults_to_the_scenario_target():
     assert result["target_kwh"] == expected_target
     assert result["annual_eur_saved"] > 0
     assert result["payback_years"] > 0
+    # Barcelona resolves to the Spanish tariff, not the flat €0.25 default.
+    assert result["electricity_price"] == pytest.approx(0.167)
+    assert result["factor"]["price_year"] == 2024
+
+
+def test_green_roof_percent_scales_capex_energy_and_carbon():
+    sites, scenarios, catalog = io.load_sites(), io.load_scenarios(), io.load_cost_catalog()
+    site = sites[sites["site"] == "Barcelona HQ"].iloc[0]
+    scenario = scenarios[scenarios["scenario"] == "Efficiency + Green Roof"].iloc[0]
+
+    def roof_capex(result):
+        breakdown = result["capex_breakdown"]
+        return float(breakdown.loc[breakdown["basis"] == "roof_area_sqm", "capex_eur"].sum())
+
+    full = calc_costs.roi_summary(site, scenario, catalog, green_roof_percent=100)
+    half = calc_costs.roi_summary(site, scenario, catalog, green_roof_percent=50)
+    zero = calc_costs.roi_summary(site, scenario, catalog, green_roof_percent=0)
+    over = calc_costs.roi_summary(site, scenario, catalog, green_roof_percent=150)
+    assert roof_capex(half) == pytest.approx(roof_capex(full) / 2)
+    assert roof_capex(zero) == 0
+    assert roof_capex(over) == pytest.approx(roof_capex(full))
+    assert full["annual_kwh_saved"] > half["annual_kwh_saved"] > zero["annual_kwh_saved"]
+    assert full["annual_tco2e_avoided"] > zero["annual_tco2e_avoided"]
+    assert full["green_roof_sequestration_t"] > 0
+    assert zero["green_roof_sequestration_t"] == 0
+
+
+def test_green_roof_off_scenario_ignores_the_slider():
+    sites, scenarios, catalog = io.load_sites(), io.load_scenarios(), io.load_cost_catalog()
+    site = sites.iloc[0]
+    efficiency = scenarios[scenarios["scenario"] == "Efficiency Pack"].iloc[0]
+    low = calc_costs.roi_summary(site, efficiency, catalog, green_roof_percent=0)
+    high = calc_costs.roi_summary(site, efficiency, catalog, green_roof_percent=100)
+    assert low["capex_eur"] == high["capex_eur"]
+    assert low["annual_kwh_saved"] == high["annual_kwh_saved"]
 
 
 # --- calc_emissions --------------------------------------------------------
@@ -168,11 +203,44 @@ def test_grid_intensity_varies_by_region_and_falls_back_safely():
     assert calc_emissions.grid_intensity(None) == calc_emissions.DEFAULT_GRID_INTENSITY_T_PER_KWH
 
 
-def test_every_site_region_has_an_explicit_factor():
-    """A new region in sites.csv silently inheriting the EU average is a trap."""
-    regions = set(io.load_sites()["region"])
-    missing = regions - set(calc_emissions.GRID_INTENSITY_T_PER_KWH)
-    assert not missing, f"no explicit grid factor for: {sorted(missing)}"
+def test_every_site_region_and_country_has_an_explicit_factor():
+    """A new region or country silently inheriting the EU average is a trap."""
+    sites = io.load_sites()
+    table = io.load_energy_factors()
+    regions = set(table.loc[table["scope"] == "region", "name"])
+    countries = set(table.loc[table["scope"] == "country", "name"])
+    missing_regions = set(sites["region"]) - regions
+    missing_countries = set(sites["country"]) - countries
+    assert not missing_regions, f"no regional factor for: {sorted(missing_regions)}"
+    assert not missing_countries, f"no country factor for: {sorted(missing_countries)}"
+
+
+def test_europe_default_tariff_matches_the_original_flat_price():
+    factor = calc_emissions.energy_factor(region="Europe")
+    assert factor["matched_on"] == "region"
+    assert factor["name"] == "Europe"
+    assert factor["electricity_eur_per_kwh"] == calc_costs.DEFAULT_ELECTRICITY_PRICE_EUR_PER_KWH
+    assert factor["price_year"] == 2024
+    assert factor["grid_year"] == 2024
+    assert factor["price_source"]
+    assert factor["grid_source"]
+
+
+def test_country_factors_differ_and_unknown_countries_use_europe():
+    spain = calc_emissions.energy_factor(country="Spain", region="Europe")
+    sweden = calc_emissions.energy_factor(country="Sweden", region="Europe")
+    singapore = calc_emissions.energy_factor(country="Singapore", region="Asia")
+    assert spain["matched_on"] == "country"
+    assert sweden["grid_t_per_kwh"] < spain["grid_t_per_kwh"] < singapore["grid_t_per_kwh"]
+    assert sweden["electricity_eur_per_kwh"] != spain["electricity_eur_per_kwh"]
+    assert spain["price_source"] and spain["grid_source"]
+    fallback = calc_emissions.energy_factor(country="Andorra", region="Europe")
+    assert fallback["matched_on"] == "region"
+    assert fallback["grid_t_per_kwh"] == 0.000233
+    assert fallback["electricity_eur_per_kwh"] == 0.25
+    unknown = calc_emissions.energy_factor(country="Atlantis", region="Atlantis")
+    assert unknown["matched_on"] == "default"
+    assert unknown["grid_t_per_kwh"] == calc_emissions.DEFAULT_GRID_INTENSITY_T_PER_KWH
 
 
 def test_same_saving_is_worth_more_carbon_in_a_dirtier_grid():
@@ -219,7 +287,7 @@ def test_vendor_score_is_bounded_and_decomposed():
     for _, vendor in io.load_vendors().iterrows():
         result = scoring.vendor_score(vendor, 35, 35, 30)
         assert 0.0 <= result["total"] <= 1.0
-        for key in ("cost_score", "quality_score", "sustainability_score"):
+        for key in ("lead_time_score", "quality_score", "sustainability_score"):
             assert 0.0 <= result[key] <= 1.0
 
 
@@ -279,6 +347,69 @@ def test_every_risk_band_is_reachable():
         for i in scoring.RISK_RANK for l in scoring.RISK_RANK
     }
     assert bands == {"Low", "Medium", "High", "Critical"}
+
+
+def test_vendor_filter_changes_with_the_site_region():
+    vendors = io.load_vendors()
+    everyone = scoring.vendors_for_region(vendors, None)
+    europe = scoring.vendors_for_region(vendors, "Europe")
+    asia = scoring.vendors_for_region(vendors, "Asia")
+    america = scoring.vendors_for_region(vendors, "North America")
+    assert len(everyone) > len(europe)
+    assert len(europe) != len(asia)
+    assert set(asia["region"]) <= {"Asia", "APAC", "Global"}
+    assert "Harbour Climate MEP" in set(asia["vendor"])
+    assert "Hudson Fit-Out" in set(america["vendor"])
+    assert "Hudson Fit-Out" not in set(europe["vendor"])
+
+
+def test_parse_upload_names_the_missing_column():
+    payload = b"site,region\nBarcelona HQ,Europe\n"
+    with pytest.raises(ValueError, match="missing required column"):
+        io.parse_upload("sites.csv", payload, "sites.csv")
+
+
+def test_parse_upload_rejects_non_numeric_values():
+    header = (
+        "site,region,country,employees,office_area_sqm,lat,lon,roof_area_sqm\n"
+    )
+    payload = (header + "A,Europe,Spain,many,1,0,0,1\n").encode()
+    with pytest.raises(ValueError, match="employees"):
+        io.parse_upload("sites.csv", payload, "bad.csv")
+
+
+def test_parse_upload_rejects_unknown_types():
+    with pytest.raises(ValueError, match="CSV or XLSX"):
+        io.parse_upload("sites.csv", b"not a table", "sites.txt")
+
+
+def test_parse_upload_csv_and_xlsx_round_trip(tmp_path):
+    sites = io.load_sites()
+    loaded = io.parse_upload("sites.csv", sites.to_csv(index=False).encode(), "sites.csv")
+    assert list(loaded["site"]) == list(sites["site"])
+
+    workbook = tmp_path / "sites.xlsx"
+    sites.to_excel(workbook, index=False)
+    loaded_xlsx = io.parse_upload("sites.csv", workbook.read_bytes(), "sites.xlsx")
+    assert list(loaded_xlsx["site"]) == list(sites["site"])
+
+
+def test_loader_uses_an_override_and_still_checks_columns():
+    override = io.load_sites().head(1).copy()
+    loaded = io.load_sites(source={"sites.csv": override})
+    assert len(loaded) == 1
+    assert loaded.iloc[0]["site"] == override.iloc[0]["site"]
+
+    broken = override.drop(columns=["country"])
+    with pytest.raises(ValueError, match="country"):
+        io.load_sites(source={"sites.csv": broken})
+
+
+def test_energy_factors_require_the_europe_default():
+    table = io.load_energy_factors().copy()
+    without_europe = table[table["name"] != "Europe"]
+    with pytest.raises(ValueError, match="Europe"):
+        io.validate_energy_factors(without_europe)
 
 
 def test_unknown_impact_scores_zero_rather_than_guessing():
